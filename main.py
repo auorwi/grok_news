@@ -28,11 +28,11 @@ GROK_MODEL = "x-ai/grok-4.1-fast"
 DEFAULT_PRESET_ID = "@preset/grok-news"
 
 # Default Parameters
-DEFAULT_MAX_RESULTS = 30
+DEFAULT_MAX_RESULTS = 20
 DEFAULT_TIMEOUT = 90   # 1.5 minutes per API request
 DEFAULT_HOURS = 4
 GLOBAL_TIMEOUT = 120   # 2 minutes total per attempt
-MAX_RETRIES = 1        # Retry once on timeout, then exit
+MAX_RETRIES = 2        # Retry once on timeout, then exit
 MAX_JSON_SIZE = 10 * 1024 * 1024  # 10MB
 
 # Dedup Parameters
