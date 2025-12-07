@@ -24,12 +24,15 @@ OPENROUTER_RESPONSES_API = "https://openrouter.ai/api/v1/responses"
 # Model Configuration
 GROK_MODEL = "x-ai/grok-4.1-fast"
 
+# Preset Configuration
+DEFAULT_PRESET_ID = "@preset/grok-news"
+
 # Default Parameters
 DEFAULT_MAX_RESULTS = 30
-DEFAULT_TIMEOUT = 120  # 2 minutes
+DEFAULT_TIMEOUT = 90   # 1.5 minutes per API request
 DEFAULT_HOURS = 4
-GLOBAL_TIMEOUT = 180  # 3 minutes
-MAX_RETRIES = 1
+GLOBAL_TIMEOUT = 120   # 2 minutes total per attempt
+MAX_RETRIES = 1        # Retry once on timeout, then exit
 MAX_JSON_SIZE = 10 * 1024 * 1024  # 10MB
 
 # Dedup Parameters
@@ -75,15 +78,102 @@ def load_prompt_template() -> str:
         sys.exit(1)
 
 
-def build_full_prompt(template: str, focus_area: str = "all", hours: int = DEFAULT_HOURS) -> str:
-    """Build complete prompt"""
+def get_json_schema() -> str:
+    """Get the JSON Schema definition for output format"""
+    return '''
+========================================
+Output JSON Schema (Only Valid Format)
+========================================
+
+Final output must be valid JSON with these exact field names.
+
+⚠️ Pay attention to "intel_content" nesting:
+- `intel_content` has 4 sibling fields: `content`, `faq_schema`, `metadata`, `sources`
+- `faq_schema` must be at SAME LEVEL as `content`, NOT inside `content`
+- Wrong: `intel_content.content.faq_schema` ❌
+- Correct: `intel_content.faq_schema` ✅
+
+{
+  "timestamp": "<UTC time of generation (ISO8601, e.g., 2025-12-04T12:00:00Z)>",
+  "hotspot_list": [
+    {
+      "topic": "One sentence summarizing the hotspot, including asset name and core action",
+      "why_important": "2-3 sentences explaining significance to market/narrative/liquidity, no price prediction or investment advice",
+      "source_type": "media / on_chain / project_announcement / regulatory / kol_opinion",
+      "related_entities": ["Related tokens/protocols/people/institutions, e.g., Bitcoin", "BTC", "BlackRock"],
+      "narrative_stage": "emerging / accelerating / mature / fading",
+      "impact_type": ["price", "narrative", "technical", "regulatory", "liquidity", "market_confidence"],
+      "referenced_tweets": [
+        {
+          "author": "@username",
+          "published_time": "<UTC time, ISO8601>",
+          "original_text": "<Keep original English, do not translate or truncate key sentences>",
+          "tweet_url": "<Tweet URL>",
+          "verification_status": "confirmed / pending_verification"
+        }
+      ],
+      "key_facts": [
+        "Each item is a fact statement with evidence in sources",
+        "Include time, amount, subject, action and other key info"
+      ],
+      "predicted_search_terms": [
+        "Predicted keywords users might search in 7-30 days, e.g., 'Solana ETF launch 2025'",
+        "Combine asset name + event type + time/location"
+      ],
+      "heat_score": {
+        "media_authority": "High / Medium / Low",
+        "engagement_index": "High / Medium / Low",
+        "onchain_data_support": "High / Medium / Low",
+        "trend_momentum": "High / Medium / Low",
+        "overall_score": "Integer 0-100"
+      },
+      "intel_content": {
+        "content": {
+          "headline": "Headline (15-25 words, include asset name + 1 key number or time)",
+          "brief": "≤200 words, 5W1H facts only, no predictions or value judgments.",
+          "analysis": "200-350 words, cover capital/chip/contagion/time dimensions, include at least one If-Then condition, no investment advice."
+        },
+        "faq_schema": [
+          {
+            "question": "Common question about this hotspot (What / Why / How)",
+            "answer": "Structured answer with at least 1 number (time/amount/quantity), no investment advice.",
+            "keywords": ["Long-tail keywords highly relevant to this Q&A"]
+          }
+        ],
+        "metadata": {
+          "timestamp": "This intel generation time (ISO8601 UTC)",
+          "source_type": "media / on_chain / project_announcement / regulatory / kol_opinion",
+          "urgency": "Breaking / Urgent / Normal",
+          "tags": ["Chain name", "Sector tag", "Event type tag, e.g., DeFi, ETF, Upgrade, Unlock"],
+          "related_assets": [
+            { "name": "Asset name, e.g., Bitcoin", "symbol": "BTC" }
+          ],
+          "language": "en-US",
+          "content_type": "trading_intel"
+        },
+        "sources": [
+          {
+            "type": "tweet / article / onchain / official_announcement / others",
+            "author": "Source author or institution name, e.g., Cointelegraph, Lookonchain, Binance",
+            "url": "Original link",
+            "published_time": "Original publish time (ISO8601 UTC)"
+          }
+        ]
+      }
+    }
+  ]
+}
+
+Strictly follow all rules above. Output valid JSON only. No commentary, no markdown, no explanations.
+'''
+
+
+def build_scan_instruction(focus_area: str = "all", hours: int = DEFAULT_HOURS) -> str:
+    """Build dynamic scan instruction (used with preset)"""
     current_time = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-
-    # Replace time placeholder
-    prompt = template.replace("{current_time}", current_time)
-
-    # Add scan instruction
+    
     scan_instruction = f"""
+Current Time: {current_time} (UTC)
 
 ========================================
 Current Scan Task
@@ -116,8 +206,35 @@ Monitoring Focus:
 
 Please select **3-5** hotspots with the most trading and narrative value, output in the JSON Schema format above.
 """
+    return scan_instruction
+
+
+def build_full_prompt(template: str, focus_area: str = "all", hours: int = DEFAULT_HOURS) -> str:
+    """Build complete prompt (traditional mode without preset)"""
+    current_time = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+    # Replace time placeholder
+    prompt = template.replace("{current_time}", current_time)
+
+    # Add scan instruction
+    scan_instruction = build_scan_instruction(focus_area, hours)
 
     return prompt + scan_instruction
+
+
+def build_preset_prompt(preset_id: str, focus_area: str = "all", hours: int = DEFAULT_HOURS) -> str:
+    """Build prompt using preset (preset mode)
+    
+    Structure:
+    1. @preset/id - references the preset with role definition and rules
+    2. JSON Schema - output format definition (local, for precise control)
+    3. Scan instruction - dynamic task with time and focus
+    """
+    json_schema = get_json_schema()
+    scan_instruction = build_scan_instruction(focus_area, hours)
+    
+    # OpenRouter preset format: @preset/id followed by local content
+    return f"{preset_id}\n{json_schema}\n{scan_instruction}"
 
 
 def clean_json_text(text: str) -> str:
@@ -463,6 +580,12 @@ Examples:
                        help="Output file path")
     parser.add_argument("--debug", action="store_true",
                        help="Enable debug mode")
+    
+    # Preset parameters
+    parser.add_argument("--use-preset", action="store_true",
+                       help="Use OpenRouter preset instead of full prompt")
+    parser.add_argument("--preset-id", default=DEFAULT_PRESET_ID,
+                       help=f"OpenRouter preset ID (default: {DEFAULT_PRESET_ID})")
 
     # Dedup parameters
     parser.add_argument("--no-dedup", action="store_true",
@@ -508,6 +631,7 @@ Examples:
             print(f"🔍 Focus Area: {args.focus}")
             print(f"🌐 Web Search: Max {args.max_results} results")
             print(f"📄 Output File: {args.output}")
+            print(f"📝 Preset Mode: {'Enabled (' + args.preset_id + ')' if args.use_preset else 'Disabled (full prompt)'}")
             print(f"🔄 Dedup: {'Disabled' if args.no_dedup else 'Enabled'}")
             print(f"📨 Feishu Push: {'Disabled' if args.no_push else 'Enabled'}")
             if not args.no_push:
@@ -528,13 +652,16 @@ Examples:
             # Get API Key
             api_key = get_api_key()
 
-            # Load prompt template
-            print("\n📖 Loading prompt template...")
-            prompt_template = load_prompt_template()
-
-            # Build full prompt
-            full_prompt = build_full_prompt(prompt_template, args.focus, args.hours)
-            print("✅ Prompt ready")
+            # Build prompt (preset or full)
+            if args.use_preset:
+                print(f"\n📝 Using preset: {args.preset_id}")
+                full_prompt = build_preset_prompt(args.preset_id, args.focus, args.hours)
+                print("✅ Preset prompt ready")
+            else:
+                print("\n📖 Loading prompt template...")
+                prompt_template = load_prompt_template()
+                full_prompt = build_full_prompt(prompt_template, args.focus, args.hours)
+                print("✅ Full prompt ready")
 
             # Discover hotspots
             result = discover_hotspots(

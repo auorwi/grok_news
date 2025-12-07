@@ -47,3 +47,7 @@ Thumbs.db
 .env
 .env.local
 
+# Debug files
+debug_*.json
+debug_*.txt
+
