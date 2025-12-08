@@ -549,12 +549,32 @@ def optimize_hotspot_content(
         "faq": [{"question": f.get("question", ""), "answer": f.get("answer", "")} for f in faq_schema]
     }
     
-    prompt = """Your target audience is regular retail investors. The following JSON contains AI-generated news content that reads too robotic and may contain grammar errors.
+    prompt = """You are a senior crypto news editor. Your audience is regular retail investors who want clear, actionable market intelligence.
 
-Please optimize each field to make it more natural and fluent. Rules:
-1. Keep the same JSON structure
-2. Length of each field must not exceed the original
-3. Output ONLY the optimized JSON, no explanation
+The following JSON contains AI-generated news content. Your job is to polish it into publication-ready quality.
+
+## Optimization Rules:
+
+### 1. Content Quality
+- Fix grammar errors and awkward phrasing
+- Make it natural and easy to read
+- Keep professional but accessible tone
+
+### 2. Content Filtering (IMPORTANT)
+Remove or rewrite any of the following:
+- Illogical or contradictory statements
+- Redundant/repetitive information
+- Technical jargon that retail investors won't understand
+- Vague filler phrases (e.g., "it remains to be seen", "time will tell")
+- Speculative claims without clear attribution
+- Self-referential AI artifacts (e.g., "as an AI", "based on my analysis")
+- Irrelevant tangents that don't serve the main story
+
+### 3. Output Requirements
+- Keep the exact same JSON structure
+- Each field should be concise - shorter is better if meaning is preserved
+- If a field contains only low-quality content, simplify it to its core message
+- Output ONLY the optimized JSON, no explanation or markdown wrapper
 
 Original JSON:
 """ + json.dumps(content_to_optimize, ensure_ascii=False, indent=2)
