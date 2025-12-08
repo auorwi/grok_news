@@ -18,11 +18,13 @@ from dotenv import load_dotenv
 from dedup_manager import DedupManager
 from feishu_bot import FeishuBot
 
-# API Endpoint
+# API Endpoints
 OPENROUTER_RESPONSES_API = "https://openrouter.ai/api/v1/responses"
+OPENROUTER_CHAT_API = "https://openrouter.ai/api/v1/chat/completions"
 
 # Model Configuration
 GROK_MODEL = "x-ai/grok-4.1-fast"
+GPT_OPTIMIZE_MODEL = "openai/gpt-5.1"
 
 # Preset Configuration
 DEFAULT_PRESET_ID = "@preset/grok-news"
@@ -518,6 +520,162 @@ def filter_hotspots_by_criteria(
     return filtered
 
 
+def optimize_hotspot_content(
+    api_key: str,
+    hotspot: Dict,
+    timeout: int = 60
+) -> Optional[Dict]:
+    """
+    Use GPT to optimize all content fields of a hotspot in one API call
+    
+    Args:
+        api_key: OpenRouter API key
+        hotspot: Hotspot dict with content to optimize
+        timeout: Request timeout in seconds
+    
+    Returns:
+        Dict with optimized content fields or None if failed
+    """
+    # Extract content to optimize
+    intel_content = hotspot.get("intel_content", {})
+    content = intel_content.get("content", {})
+    faq_schema = intel_content.get("faq_schema", [])
+    
+    # Build content structure for optimization
+    content_to_optimize = {
+        "headline": content.get("headline", ""),
+        "brief": content.get("brief", ""),
+        "analysis": content.get("analysis", ""),
+        "faq": [{"question": f.get("question", ""), "answer": f.get("answer", "")} for f in faq_schema]
+    }
+    
+    prompt = """Your target audience is regular retail investors. The following JSON contains AI-generated news content that reads too robotic and may contain grammar errors.
+
+Please optimize each field to make it more natural and fluent. Rules:
+1. Keep the same JSON structure
+2. Length of each field must not exceed the original
+3. Output ONLY the optimized JSON, no explanation
+
+Original JSON:
+""" + json.dumps(content_to_optimize, ensure_ascii=False, indent=2)
+    
+    payload = {
+        "model": GPT_OPTIMIZE_MODEL,
+        "messages": [
+            {"role": "user", "content": prompt}
+        ],
+        "max_tokens": 3000,
+        "temperature": 0.7
+    }
+    
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    
+    try:
+        resp = requests.post(
+            OPENROUTER_CHAT_API,
+            headers=headers,
+            json=payload,
+            timeout=timeout
+        )
+        resp.raise_for_status()
+        result = resp.json()
+        
+        # Extract optimized content
+        optimized_text = result.get("choices", [{}])[0].get("message", {}).get("content", "")
+        if not optimized_text:
+            return None
+        
+        # Parse JSON from response
+        optimized_text = optimized_text.strip()
+        if optimized_text.startswith("```json"):
+            optimized_text = optimized_text[7:]
+        if optimized_text.startswith("```"):
+            optimized_text = optimized_text[3:]
+        if optimized_text.endswith("```"):
+            optimized_text = optimized_text[:-3]
+        
+        return json.loads(optimized_text.strip())
+        
+    except json.JSONDecodeError as e:
+        print(f"   ⚠️ Failed to parse GPT response: {str(e)}")
+        return None
+    except Exception as e:
+        print(f"   ⚠️ GPT optimization failed: {str(e)}")
+        return None
+
+
+def optimize_hotspots(
+    api_key: str,
+    hotspots: List[Dict],
+    debug: bool = False
+) -> List[Dict]:
+    """
+    Optimize hotspot content using GPT (one API call per hotspot)
+    
+    Args:
+        api_key: OpenRouter API key
+        hotspots: List of hotspots to optimize
+        debug: Enable debug output
+    
+    Returns:
+        List of hotspots with optimized content
+    """
+    print("\n✨ Optimizing content with GPT...")
+    
+    optimized_hotspots = []
+    
+    for i, hotspot in enumerate(hotspots, 1):
+        topic = hotspot.get("topic", "N/A")[:40]
+        print(f"   [{i}/{len(hotspots)}] {topic}...")
+        
+        # Deep copy to avoid modifying original
+        optimized = json.loads(json.dumps(hotspot))
+        
+        # Optimize all content in one API call
+        optimized_content = optimize_hotspot_content(api_key, hotspot)
+        
+        if optimized_content:
+            # Update headline, brief, analysis
+            intel_content = optimized.get("intel_content", {})
+            content = intel_content.get("content", {})
+            
+            if optimized_content.get("headline"):
+                content["headline"] = optimized_content["headline"]
+            if optimized_content.get("brief"):
+                content["brief"] = optimized_content["brief"]
+            if optimized_content.get("analysis"):
+                content["analysis"] = optimized_content["analysis"]
+            
+            intel_content["content"] = content
+            
+            # Update FAQ
+            if optimized_content.get("faq"):
+                faq_schema = intel_content.get("faq_schema", [])
+                for j, opt_faq in enumerate(optimized_content["faq"]):
+                    if j < len(faq_schema):
+                        if opt_faq.get("question"):
+                            faq_schema[j]["question"] = opt_faq["question"]
+                        if opt_faq.get("answer"):
+                            faq_schema[j]["answer"] = opt_faq["answer"]
+                intel_content["faq_schema"] = faq_schema
+            
+            optimized["intel_content"] = intel_content
+            
+            if debug:
+                print(f"      ✓ All content optimized")
+        else:
+            print(f"      ⚠️ Using original content")
+        
+        optimized_hotspots.append(optimized)
+    
+    print(f"   ✅ Optimization complete for {len(optimized_hotspots)} hotspots")
+    
+    return optimized_hotspots
+
+
 def save_result(data: Dict[str, Any], output_file: str):
     """Save result to file"""
     # Ensure output directory exists
@@ -612,6 +770,10 @@ Examples:
                        help=f"Max push count (default: {DEFAULT_MAX_PUSH_COUNT})")
     parser.add_argument("--title", default="🚀 Crypto Market Hotspots",
                        help="Feishu card title")
+    
+    # Content optimization parameters
+    parser.add_argument("--no-optimize", action="store_true",
+                       help="Skip GPT content optimization before push")
 
     args = parser.parse_args()
 
@@ -745,6 +907,14 @@ Examples:
                     print(f"   (Min score: {args.min_score}, Urgent only: {args.only_urgent})")
                 else:
                     print(f"📋 Hotspots to push: {len(hotspots_to_push)}")
+
+                    # Optimize content with GPT before push
+                    if not args.no_optimize:
+                        hotspots_to_push = optimize_hotspots(
+                            api_key=api_key,
+                            hotspots=hotspots_to_push,
+                            debug=args.debug
+                        )
 
                     try:
                         # Initialize Feishu bot
